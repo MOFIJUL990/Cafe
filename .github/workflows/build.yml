@@ -1,0 +1,111 @@
+name: Build Kanchans Cafe APK and Website
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Extract uploaded project ZIP (if needed)
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f package.json && -f capacitor.config.ts ]]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
+          if [[ ${#archives[@]} -ne 1 ]]; then
+            echo "::error::Upload exactly one project ZIP to the repository root, or upload extracted project files. Found ${#archives[@]} ZIP file(s)."
+            exit 1
+          fi
+
+          mkdir -p _project
+          unzip -q "${archives[0]}" -d _project
+          mapfile -t manifests < <(find _project -type f -name package.json -not -path '*/node_modules/*' -not -path '*/functions/*' -print)
+          project_dir=""
+          for manifest in "${manifests[@]}"; do
+            candidate="$(dirname "$manifest")"
+            if [[ -f "$candidate/capacitor.config.ts" && -f "$candidate/src/App.tsx" ]]; then
+              project_dir="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$project_dir" ]]; then
+            echo "::error::ZIP extracted, but no Kanchans Cafe project was found (expected package.json, capacitor.config.ts and src/App.tsx)."
+            find _project -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+          echo "Project found at: $project_dir"
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Install project dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: npm install --no-audit --no-fund
+
+      - name: Build responsive website
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+        run: npm run build
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Generate Android project and sync web assets
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          npx cap add android
+          npx cap sync android
+
+      - name: Build Android debug APK
+        working-directory: ${{ steps.project.outputs.dir }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kanchans-cafe-debug-apk
+          path: ${{ steps.project.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload website build
+        uses: actions/upload-artifact@v4
+        with:
+          name: kanchans-cafe-website
+          path: ${{ steps.project.outputs.dir }}/dist/
+          if-no-files-found: error
+          retention-days: 14
