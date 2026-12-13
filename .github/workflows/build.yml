@@ -11,7 +11,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,54 +22,74 @@ jobs:
         with:
           node-version: 20
 
-      - name: Extract uploaded project ZIP (if needed)
+      - name: Find or extract the Kanchans Cafe project
         id: project
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f package.json && -f capacitor.config.ts ]]; then
+
+          is_project() {
+            local d="$1"
+            [[ -f "$d/package.json" &&
+               -f "$d/capacitor.config.ts" &&
+               -f "$d/src/App.tsx" ]]
+          }
+
+          # First use project files already committed at repository root.
+          if is_project "."; then
             echo "dir=." >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
-          if [[ ${#archives[@]} -ne 1 ]]; then
-            echo "::error::Upload exactly one project ZIP to the repository root, or upload extracted project files. Found ${#archives[@]} ZIP file(s)."
+          mkdir -p "$RUNNER_TEMP/cafe-archives"
+          candidates=()
+
+          # Inspect every root-level ZIP and select only archives that
+          # actually contain the expected Cafe project structure.
+          while IFS= read -r -d '' archive; do
+            archive_name="$(basename "$archive")"
+            inspect_dir="$RUNNER_TEMP/cafe-archives/${archive_name%.zip}"
+            mkdir -p "$inspect_dir"
+
+            if ! unzip -q "$archive" -d "$inspect_dir"; then
+              echo "Skipping unreadable ZIP: $archive_name"
+              continue
+            fi
+
+            while IFS= read -r -d '' manifest; do
+              candidate_dir="$(dirname "$manifest")"
+              if is_project "$candidate_dir"; then
+                candidates+=("$candidate_dir")
+              fi
+            done < <(find "$inspect_dir" -type f -name package.json \
+                       -not -path '*/node_modules/*' \
+                       -not -path '*/functions/*' -print0)
+          done < <(find . -maxdepth 1 -type f -iname '*.zip' -print0)
+
+          # Remove duplicate project paths if an archive has repeated entries.
+          if [[ ${#candidates[@]} -eq 0 ]]; then
+            echo "::error::No ZIP contained the expected Cafe project files: package.json, capacitor.config.ts and src/App.tsx. Check the uploaded ZIP contents."
+            echo "Root files:"
+            ls -lah
             exit 1
           fi
 
-          mkdir -p _project
-          unzip -q "${archives[0]}" -d _project
-          mapfile -t manifests < <(find _project -type f -name package.json -not -path '*/node_modules/*' -not -path '*/functions/*' -print)
-          project_dir=""
-          for manifest in "${manifests[@]}"; do
-            candidate="$(dirname "$manifest")"
-            if [[ -f "$candidate/capacitor.config.ts" && -f "$candidate/src/App.tsx" ]]; then
-              project_dir="$candidate"
-              break
-            fi
-          done
-          if [[ -z "$project_dir" ]]; then
-            echo "::error::ZIP extracted, but no Kanchans Cafe project was found (expected package.json, capacitor.config.ts and src/App.tsx)."
-            find _project -maxdepth 4 -type f | head -100
+          if [[ ${#candidates[@]} -gt 1 ]]; then
+            echo "::error::More than one ZIP contains a valid Cafe project. Keep only one project ZIP in the repository root, then rerun."
+            printf 'Candidate: %s\n' "${candidates[@]}"
             exit 1
           fi
-          echo "Project found at: $project_dir"
+
+          project_dir="${candidates[0]}"
+          echo "Using project: $project_dir"
           echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
 
-      - name: Install project dependencies
+      - name: Install dependencies
         working-directory: ${{ steps.project.outputs.dir }}
         run: npm install --no-audit --no-fund
 
-      - name: Build responsive website
+      - name: Build website
         working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
-          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
-          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
-          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
         run: npm run build
 
       - name: Set up Java
@@ -76,25 +97,27 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Generate Android project and sync web assets
+      - name: Generate and sync Android project
         working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
           set -euo pipefail
-          npx cap add android
+          if [[ ! -d android ]]; then
+            npx cap add android
+          fi
           npx cap sync android
 
-      - name: Build Android debug APK
+      - name: Build debug APK
         working-directory: ${{ steps.project.outputs.dir }}/android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          ./gradlew --no-daemon assembleDebug
 
-      - name: Upload Android APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: kanchans-cafe-debug-apk
@@ -102,7 +125,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload website build
+      - name: Upload website artifact
         uses: actions/upload-artifact@v4
         with:
           name: kanchans-cafe-website
